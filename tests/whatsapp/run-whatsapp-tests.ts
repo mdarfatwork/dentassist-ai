@@ -8,9 +8,13 @@ if (typeof process.loadEnvFile === "function") {
 }
 
 import { runWhatsAppIntegrationTests } from "./whatsapp-integration.test";
+import { runWhatsAppContextTests } from "./whatsapp-context.test";
+import { runWhatsAppContextDebugTests } from "./whatsapp-context-debug.test";
 
 async function main() {
   try {
+    await runWhatsAppContextDebugTests();
+    await runWhatsAppContextTests();
     await runWhatsAppIntegrationTests();
     process.exit(0);
   } catch (err: unknown) {

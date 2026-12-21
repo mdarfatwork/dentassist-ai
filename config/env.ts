@@ -82,6 +82,7 @@ const envSchema = z.object({
   WHATSAPP_WORKER_SECRET: z
     .string()
     .default("dentassist-whatsapp-worker-secret-dev"),
+  WHATSAPP_AI_CONTEXT_DEBUG: z.boolean().default(false),
 });
 
 const rawEnv = {
@@ -170,6 +171,7 @@ const rawEnv = {
   WHATSAPP_WORKER_SECRET:
     process.env.WHATSAPP_WORKER_SECRET ||
     "dentassist-whatsapp-worker-secret-dev",
+  WHATSAPP_AI_CONTEXT_DEBUG: process.env.WHATSAPP_AI_CONTEXT_DEBUG === "true",
 };
 
 const parsed = envSchema.safeParse(rawEnv);

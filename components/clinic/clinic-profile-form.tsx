@@ -3,27 +3,21 @@
 import {
   useState,
   useRef,
-  useMemo,
   useTransition,
   type ChangeEvent,
   type SubmitEvent,
 } from "react";
 import { useRouter } from "next/navigation";
 import { trpc } from "@/lib/trpc/client";
-import { useOrganization } from "@/components/organization/organization-provider";
+import {
+  useOrganization,
+  type OrganizationContextType,
+} from "@/components/organization/organization-provider";
 import {
   updateClinicProfileSchema,
-  IANA_TIMEZONES,
   type UpdateClinicProfileInput,
 } from "@/lib/validations/clinic";
-import {
-  Combobox,
-  ComboboxInput,
-  ComboboxContent,
-  ComboboxList,
-  ComboboxItem,
-  ComboboxEmpty,
-} from "@/components/ui/combobox";
+import { ClinicTimezoneCombobox } from "@/components/clinic/clinic-timezone-combobox";
 import {
   Card,
   CardContent,
@@ -52,8 +46,31 @@ import {
   RotateCcw,
 } from "lucide-react";
 
-interface ClinicProfileFormProps {
+export interface ClinicProfileFormProps {
   onSaved?: () => void;
+}
+
+export type ClinicProfileOrganization = Pick<
+  OrganizationContextType,
+  | "id"
+  | "name"
+  | "description"
+  | "logoUrl"
+  | "phone"
+  | "email"
+  | "address"
+  | "timezone"
+>;
+
+export interface ClinicProfileFormContentProps {
+  readonly activeOrganization: ClinicProfileOrganization | null;
+  readonly onSaveProfile: (data: UpdateClinicProfileInput) => Promise<unknown>;
+  readonly isPending?: boolean;
+  readonly onRefetchOrganizations?: () => Promise<void>;
+  readonly onRefreshRoute?: () => void;
+  readonly onSaved?: () => void;
+  readonly timezoneReferenceDate?: Date;
+  readonly detectedTimezoneOverride?: string | null;
 }
 
 export function ClinicProfileForm({
@@ -62,7 +79,34 @@ export function ClinicProfileForm({
   const router = useRouter();
   const { activeOrganization, refetch } = useOrganization();
   const [, startTransition] = useTransition();
+  const updateProfileMutation = trpc.organization.updateProfile.useMutation();
 
+  return (
+    <ClinicProfileFormContent
+      activeOrganization={activeOrganization}
+      onSaveProfile={(data) => updateProfileMutation.mutateAsync(data)}
+      isPending={updateProfileMutation.isPending}
+      onRefetchOrganizations={refetch}
+      onRefreshRoute={() => {
+        startTransition(() => {
+          router.refresh();
+        });
+      }}
+      onSaved={onSaved}
+    />
+  );
+}
+
+export function ClinicProfileFormContent({
+  activeOrganization,
+  onSaveProfile,
+  isPending = false,
+  onRefetchOrganizations,
+  onRefreshRoute,
+  onSaved,
+  timezoneReferenceDate,
+  detectedTimezoneOverride,
+}: Readonly<ClinicProfileFormContentProps>) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [formData, setFormData] = useState<UpdateClinicProfileInput>({
@@ -80,14 +124,6 @@ export function ClinicProfileForm({
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [logoFileError, setLogoFileError] = useState<string | null>(null);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
-
-  const timezoneOptions = useMemo(() => {
-    const list = [...IANA_TIMEZONES];
-    if (formData.timezone && !list.includes(formData.timezone)) {
-      list.unshift(formData.timezone);
-    }
-    return list;
-  }, [formData.timezone]);
 
   const [prevOrgId, setPrevOrgId] = useState(activeOrganization?.id);
 
@@ -107,8 +143,6 @@ export function ClinicProfileForm({
     setErrorMessage(null);
     setSuccessMessage(null);
   }
-
-  const updateProfileMutation = trpc.organization.updateProfile.useMutation();
 
   const handleInputChange = (
     field: keyof UpdateClinicProfileInput,
@@ -240,12 +274,10 @@ export function ClinicProfileForm({
     }
 
     try {
-      await updateProfileMutation.mutateAsync(validation.data);
+      await onSaveProfile(validation.data);
       setSuccessMessage("Clinic profile updated successfully.");
-      await refetch();
-      startTransition(() => {
-        router.refresh();
-      });
+      await onRefetchOrganizations?.();
+      onRefreshRoute?.();
       onSaved?.();
     } catch (err: unknown) {
       console.error("Failed to update clinic profile:", err);
@@ -280,7 +312,7 @@ export function ClinicProfileForm({
     </>
   );
 
-  if (updateProfileMutation.isPending) {
+  if (isPending) {
     submitButtonContent = (
       <>
         <Spinner className="mr-1.5" /> Saving Changes...
@@ -354,7 +386,7 @@ export function ClinicProfileForm({
                   accept="image/png,image/jpeg,image/webp,image/svg+xml"
                   className="hidden"
                   id="clinic-logo-input"
-                  disabled={isUploadingLogo || updateProfileMutation.isPending}
+                  disabled={isUploadingLogo || isPending}
                 />
                 <Button
                   type="button"
@@ -362,7 +394,7 @@ export function ClinicProfileForm({
                   size="sm"
                   className="gap-1.5"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={isUploadingLogo || updateProfileMutation.isPending}
+                  disabled={isUploadingLogo || isPending}
                 >
                   {isUploadingLogo ? (
                     <>
@@ -383,7 +415,7 @@ export function ClinicProfileForm({
                     size="sm"
                     className="text-destructive hover:text-destructive gap-1.5"
                     onClick={handleRemoveLogo}
-                    disabled={updateProfileMutation.isPending}
+                    disabled={isPending}
                   >
                     <Trash2 className="size-3.5" />
                     Remove
@@ -406,7 +438,7 @@ export function ClinicProfileForm({
                 value={formData.name}
                 onChange={(e) => handleInputChange("name", e.target.value)}
                 placeholder="e.g. Bright Smile Dental"
-                disabled={updateProfileMutation.isPending}
+                disabled={isPending}
                 aria-invalid={!!fieldErrors.name}
               />
               {fieldErrors.name && (
@@ -423,45 +455,15 @@ export function ClinicProfileForm({
                 <Globe2 className="size-3.5 text-primary" /> Clinic Timezone{" "}
                 <span className="text-destructive">*</span>
               </Label>
-              <div className="relative">
-                <Combobox
-                  items={timezoneOptions}
-                  value={formData.timezone || "UTC"}
-                  onValueChange={(val) => {
-                    if (val) {
-                      handleInputChange("timezone", val);
-                    }
-                  }}
-                  disabled={updateProfileMutation.isPending}
-                >
-                  <ComboboxInput
-                    id="clinic-timezone"
-                    placeholder="Search & select timezone (e.g. New York, London, Kolkata)..."
-                    className="w-full"
-                    showClear
-                  />
-                  <ComboboxContent className="max-h-72 w-(--anchor-width) overflow-y-auto">
-                    <ComboboxEmpty className="py-3 text-xs text-muted-foreground text-center">
-                      No matching timezone found.
-                    </ComboboxEmpty>
-                    <ComboboxList className="max-h-60 overflow-y-auto">
-                      {(tz: string) => (
-                        <ComboboxItem key={tz} value={tz}>
-                          {tz}
-                        </ComboboxItem>
-                      )}
-                    </ComboboxList>
-                  </ComboboxContent>
-                </Combobox>
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                Determines scheduling slots and calendar event offsets.
-              </p>
-              {fieldErrors.timezone && (
-                <p className="text-xs text-destructive">
-                  {fieldErrors.timezone}
-                </p>
-              )}
+              <ClinicTimezoneCombobox
+                id="clinic-timezone"
+                value={formData.timezone || "UTC"}
+                onChange={(tz) => handleInputChange("timezone", tz)}
+                disabled={isPending}
+                error={fieldErrors.timezone}
+                referenceDate={timezoneReferenceDate}
+                detectedTimezoneOverride={detectedTimezoneOverride}
+              />
             </div>
 
             {/* Business Phone */}
@@ -478,7 +480,7 @@ export function ClinicProfileForm({
                 value={formData.phone ?? ""}
                 onChange={(e) => handleInputChange("phone", e.target.value)}
                 placeholder="+1 (555) 234-5678"
-                disabled={updateProfileMutation.isPending}
+                disabled={isPending}
                 aria-invalid={!!fieldErrors.phone}
               />
               {fieldErrors.phone && (
@@ -501,7 +503,7 @@ export function ClinicProfileForm({
                 value={formData.email ?? ""}
                 onChange={(e) => handleInputChange("email", e.target.value)}
                 placeholder="reception@brightsmile.com"
-                disabled={updateProfileMutation.isPending}
+                disabled={isPending}
                 aria-invalid={!!fieldErrors.email}
               />
               {fieldErrors.email && (
@@ -523,7 +525,7 @@ export function ClinicProfileForm({
               value={formData.address ?? ""}
               onChange={(e) => handleInputChange("address", e.target.value)}
               placeholder="e.g. 742 Evergreen Terrace, Suite 100, Springfield, IL"
-              disabled={updateProfileMutation.isPending}
+              disabled={isPending}
               aria-invalid={!!fieldErrors.address}
             />
             {fieldErrors.address && (
@@ -542,7 +544,7 @@ export function ClinicProfileForm({
               value={formData.description ?? ""}
               onChange={(e) => handleInputChange("description", e.target.value)}
               placeholder="Provide a brief overview of your practice, dental specialties, and care philosophy..."
-              disabled={updateProfileMutation.isPending}
+              disabled={isPending}
               aria-invalid={!!fieldErrors.description}
             />
             {fieldErrors.description && (
@@ -559,7 +561,7 @@ export function ClinicProfileForm({
             variant="outline"
             size="sm"
             onClick={handleReset}
-            disabled={updateProfileMutation.isPending || isUploadingLogo}
+            disabled={isPending || isUploadingLogo}
             className="gap-1.5"
           >
             <RotateCcw className="size-3.5" /> Reset
@@ -567,7 +569,7 @@ export function ClinicProfileForm({
 
           <Button
             type="submit"
-            disabled={updateProfileMutation.isPending || isUploadingLogo}
+            disabled={isPending || isUploadingLogo}
             className="gap-1.5 font-medium"
           >
             {submitButtonContent}

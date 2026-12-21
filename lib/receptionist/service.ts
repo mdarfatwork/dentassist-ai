@@ -11,14 +11,23 @@ import { isPureGreeting, getClinicGreetingResponse } from "./greetings";
 import { ReceptionistProfiler } from "./profiler";
 import { ReceptionistWorkflowCoordinator } from "./workflow";
 import { AITraceCollector } from "./trace";
+import {
+  type WhatsAppDebugContext,
+  emitWhatsAppContextDebug,
+  hashDebugIdentifier,
+  isWhatsAppContextDebugEnabled,
+  redactAndBoundPreview,
+} from "@/lib/whatsapp/context-debug";
 
 export interface ProcessMessageInput {
   organizationId: string;
   conversationId?: string;
+  sessionId?: string;
   message: string;
   channel?: "chat" | "voice";
   traceId?: string;
   turnId?: string;
+  debugContext?: WhatsAppDebugContext;
 }
 
 /**
@@ -72,26 +81,96 @@ export class ReceptionistService {
       const conversation = await this.getOrCreateConversation(
         organizationId,
         input.conversationId,
+        input.sessionId,
+        input.debugContext,
+        trimmedMessage,
+        input.channel || "chat",
       );
       traceCollector.setConversationId(conversation.id);
 
-      await db.conversationMessage.create({
-        data: {
-          conversationId: conversation.id,
-          role: "USER",
-          content: trimmedMessage,
-        },
-      });
+      let persistenceError: string | null = null;
+      let savedAssistantMsgId: string | null = null;
+      try {
+        await db.conversationMessage.create({
+          data: {
+            conversationId: conversation.id,
+            role: "USER",
+            content: trimmedMessage,
+          },
+        });
+      } catch (err: unknown) {
+        persistenceError = err instanceof Error ? err.message : String(err);
+        if (input.debugContext) {
+          input.debugContext.turnSummary.persistenceOutcome = "failed";
+          emitWhatsAppContextDebug("RESPONSE_PERSISTED", {
+            correlationId: input.debugContext.correlationId,
+            conversationId: conversation.id,
+            assistantResponseProduced: false,
+            responseMessageId: null,
+            responsePreview: "",
+            persistedSuccessfully: false,
+            toolMessagesPersistedCount: 0,
+            bookingStatePersisted: false,
+            persistenceError,
+            retrievableByHistoryQuery: false,
+          });
+        }
+        throw err;
+      }
 
       const greetingReply = getClinicGreetingResponse(clinicName);
 
-      await db.conversationMessage.create({
-        data: {
+      try {
+        const savedAssistant = await db.conversationMessage.create({
+          data: {
+            conversationId: conversation.id,
+            role: "ASSISTANT",
+            content: greetingReply,
+          },
+        });
+        savedAssistantMsgId = savedAssistant.id;
+      } catch (err: unknown) {
+        persistenceError = err instanceof Error ? err.message : String(err);
+        if (input.debugContext) {
+          input.debugContext.turnSummary.persistenceOutcome = "failed";
+          emitWhatsAppContextDebug("RESPONSE_PERSISTED", {
+            correlationId: input.debugContext.correlationId,
+            conversationId: conversation.id,
+            assistantResponseProduced: true,
+            responseMessageId: null,
+            responsePreview: redactAndBoundPreview(greetingReply, 100),
+            persistedSuccessfully: false,
+            toolMessagesPersistedCount: 0,
+            bookingStatePersisted: false,
+            persistenceError,
+            retrievableByHistoryQuery: false,
+          });
+        }
+        throw err;
+      }
+
+      if (input.debugContext) {
+        input.debugContext.turnSummary.aiOutcome = "greeting_fastpath";
+        input.debugContext.turnSummary.persistenceOutcome = "persisted";
+        const retrievableByHistoryQuery = savedAssistantMsgId
+          ? await this.verifyPersistedMessageRetrievable(
+              conversation.id,
+              savedAssistantMsgId,
+            )
+          : false;
+        emitWhatsAppContextDebug("RESPONSE_PERSISTED", {
+          correlationId: input.debugContext.correlationId,
           conversationId: conversation.id,
-          role: "ASSISTANT",
-          content: greetingReply,
-        },
-      });
+          assistantResponseProduced: true,
+          responseMessageId: savedAssistantMsgId,
+          responsePreview: redactAndBoundPreview(greetingReply, 100),
+          persistedSuccessfully: true,
+          toolMessagesPersistedCount: 0,
+          bookingStatePersisted: false,
+          persistenceError: null,
+          retrievableByHistoryQuery,
+        });
+      }
 
       const currentBookingState: BookingState =
         (conversation.bookingState as BookingState) || {};
@@ -153,6 +232,23 @@ export class ReceptionistService {
 
       const trace = traceCollector.complete("blocked");
 
+      if (input.debugContext) {
+        input.debugContext.turnSummary.aiOutcome = "prompt_guard_blocked";
+        emitWhatsAppContextDebug("CONVERSATION_RESOLVED", {
+          correlationId: input.debugContext.correlationId,
+          clinicId: organizationId,
+          conversationId: input.conversationId ?? null,
+          channel: input.channel || "chat",
+          outcome: "unresolved",
+          lookupStrategy: "none",
+          fallbackUsed: false,
+          reason: "prompt_guard_blocked",
+          sessionRef: input.sessionId
+            ? hashDebugIdentifier(input.sessionId)
+            : null,
+        });
+      }
+
       return {
         conversationId: input.conversationId,
         reply:
@@ -181,6 +277,10 @@ export class ReceptionistService {
     const conversation = await this.getOrCreateConversation(
       organizationId,
       input.conversationId,
+      input.sessionId,
+      input.debugContext,
+      trimmedMessage,
+      input.channel || "chat",
     );
     traceCollector.setConversationId(conversation.id);
     const convDuration = Number((performance.now() - convStart).toFixed(1));
@@ -227,26 +327,48 @@ export class ReceptionistService {
       historyMessages: conversation.messages,
       profiler,
       traceCollector,
+      debugContext: input.debugContext,
     });
 
     // 6. Persist any executed tool calls into conversation history
+    let toolMessagesPersistedCount = 0;
     if (workflowResult.toolCalls.length > 0) {
       profiler.startStage("DB Save Tool Messages");
-      for (const tc of workflowResult.toolCalls) {
-        await db.conversationMessage.create({
-          data: {
+      try {
+        for (const tc of workflowResult.toolCalls) {
+          await db.conversationMessage.create({
+            data: {
+              conversationId: conversation.id,
+              role: "TOOL",
+              content:
+                typeof tc.result === "string"
+                  ? tc.result
+                  : JSON.stringify(tc.result),
+              toolName: tc.name,
+              toolCallId: tc.id,
+              toolArgs: tc.args as unknown as Prisma.InputJsonValue,
+              toolResult: tc.result as unknown as Prisma.InputJsonValue,
+            },
+          });
+          toolMessagesPersistedCount++;
+        }
+      } catch (err: unknown) {
+        if (input.debugContext) {
+          input.debugContext.turnSummary.persistenceOutcome = "failed";
+          emitWhatsAppContextDebug("RESPONSE_PERSISTED", {
+            correlationId: input.debugContext.correlationId,
             conversationId: conversation.id,
-            role: "TOOL",
-            content:
-              typeof tc.result === "string"
-                ? tc.result
-                : JSON.stringify(tc.result),
-            toolName: tc.name,
-            toolCallId: tc.id,
-            toolArgs: tc.args as unknown as Prisma.InputJsonValue,
-            toolResult: tc.result as unknown as Prisma.InputJsonValue,
-          },
-        });
+            assistantResponseProduced: Boolean(workflowResult.reply),
+            responseMessageId: null,
+            responsePreview: redactAndBoundPreview(workflowResult.reply, 100),
+            persistedSuccessfully: false,
+            toolMessagesPersistedCount,
+            bookingStatePersisted: false,
+            persistenceError: err instanceof Error ? err.message : String(err),
+            retrievableByHistoryQuery: false,
+          });
+        }
+        throw err;
       }
       profiler.endStage("DB Save Tool Messages", {
         count: workflowResult.toolCalls.length,
@@ -267,25 +389,68 @@ export class ReceptionistService {
     // 7. Persist assistant response & updated booking state
     profiler.startStage("DB Save Assistant Response");
     const asstSaveStart = performance.now();
-    await db.conversationMessage.create({
-      data: {
-        conversationId: conversation.id,
-        role: "ASSISTANT",
-        content: workflowResult.reply,
-      },
-    });
+    let savedAssistantMsgId: string | null = null;
+    try {
+      const savedAssistant = await db.conversationMessage.create({
+        data: {
+          conversationId: conversation.id,
+          role: "ASSISTANT",
+          content: workflowResult.reply,
+        },
+      });
+      savedAssistantMsgId = savedAssistant.id;
 
-    await db.conversation.update({
-      where: { id: conversation.id },
-      data: {
-        bookingState:
-          workflowResult.bookingState as unknown as Prisma.InputJsonValue,
-      },
-    });
+      await db.conversation.update({
+        where: { id: conversation.id },
+        data: {
+          bookingState:
+            workflowResult.bookingState as unknown as Prisma.InputJsonValue,
+        },
+      });
+    } catch (err: unknown) {
+      if (input.debugContext) {
+        input.debugContext.turnSummary.persistenceOutcome = "failed";
+        emitWhatsAppContextDebug("RESPONSE_PERSISTED", {
+          correlationId: input.debugContext.correlationId,
+          conversationId: conversation.id,
+          assistantResponseProduced: Boolean(workflowResult.reply),
+          responseMessageId: savedAssistantMsgId,
+          responsePreview: redactAndBoundPreview(workflowResult.reply, 100),
+          persistedSuccessfully: false,
+          toolMessagesPersistedCount,
+          bookingStatePersisted: false,
+          persistenceError: err instanceof Error ? err.message : String(err),
+          retrievableByHistoryQuery: false,
+        });
+      }
+      throw err;
+    }
     const asstSaveDuration = Number(
       (performance.now() - asstSaveStart).toFixed(1),
     );
     profiler.endStage("DB Save Assistant Response");
+
+    if (input.debugContext) {
+      input.debugContext.turnSummary.persistenceOutcome = "persisted";
+      const retrievableByHistoryQuery = savedAssistantMsgId
+        ? await this.verifyPersistedMessageRetrievable(
+            conversation.id,
+            savedAssistantMsgId,
+          )
+        : false;
+      emitWhatsAppContextDebug("RESPONSE_PERSISTED", {
+        correlationId: input.debugContext.correlationId,
+        conversationId: conversation.id,
+        assistantResponseProduced: Boolean(workflowResult.reply),
+        responseMessageId: savedAssistantMsgId,
+        responsePreview: redactAndBoundPreview(workflowResult.reply, 100),
+        persistedSuccessfully: true,
+        toolMessagesPersistedCount,
+        bookingStatePersisted: true,
+        persistenceError: null,
+        retrievableByHistoryQuery,
+      });
+    }
 
     traceCollector.recordEvent({
       stage: "DB Save Assistant Response",
@@ -340,29 +505,279 @@ export class ReceptionistService {
   private static async getOrCreateConversation(
     organizationId: string,
     conversationId?: string,
+    sessionId?: string,
+    debugContext?: WhatsAppDebugContext,
+    currentMessage?: string,
+    channel?: string,
   ) {
-    if (conversationId) {
-      const existing = await db.conversation.findFirst({
-        where: { id: conversationId, organizationId },
+    const contextWindowLimit = 20;
+    const messageHistoryInclude = {
+      messages: {
+        orderBy: [{ createdAt: "desc" as const }, { id: "desc" as const }],
+        take: contextWindowLimit,
+      },
+    };
+
+    let resolved: Awaited<ReturnType<typeof db.conversation.create>> & {
+      messages: Array<{
+        id: string;
+        role: string;
+        content: string;
+        createdAt: Date;
+        toolName: string | null;
+        toolCallId: string | null;
+      }>;
+    };
+    let outcome: "existing_found" | "created_new" = "created_new";
+    let lookupStrategy: "conversationId" | "sessionId" | "create_new" =
+      "create_new";
+    let fallbackUsed = false;
+    let reason: string | null = null;
+
+    try {
+      if (conversationId) {
+        const existing = await db.conversation.findFirst({
+          where: { id: conversationId, organizationId },
+          include: messageHistoryInclude,
+        });
+        if (existing) {
+          existing.messages.reverse();
+          resolved = existing;
+          outcome = "existing_found";
+          lookupStrategy = "conversationId";
+          await this.emitConversationAndHistoryDebug({
+            organizationId,
+            conversation: resolved,
+            sessionId,
+            channel,
+            outcome,
+            lookupStrategy,
+            fallbackUsed,
+            reason,
+            contextWindowLimit,
+            currentMessage,
+            debugContext,
+          });
+          return resolved;
+        }
+        fallbackUsed = true;
+        reason = "conversationId_not_found";
+      }
+
+      if (sessionId) {
+        const existingBySession = await db.conversation.findFirst({
+          where: { organizationId, sessionId },
+          orderBy: { updatedAt: "desc" },
+          include: messageHistoryInclude,
+        });
+        if (existingBySession) {
+          existingBySession.messages.reverse();
+          resolved = existingBySession;
+          outcome = "existing_found";
+          lookupStrategy = "sessionId";
+          await this.emitConversationAndHistoryDebug({
+            organizationId,
+            conversation: resolved,
+            sessionId,
+            channel,
+            outcome,
+            lookupStrategy,
+            fallbackUsed,
+            reason,
+            contextWindowLimit,
+            currentMessage,
+            debugContext,
+          });
+          return resolved;
+        }
+        fallbackUsed = true;
+        reason = "no_matching_session_conversation";
+      } else if (!conversationId) {
+        reason = "no_conversation_or_session_identifier";
+      }
+
+      resolved = await db.conversation.create({
+        data: {
+          organizationId,
+          ...(sessionId ? { sessionId } : {}),
+          bookingState: {},
+        },
         include: {
-          messages: {
-            orderBy: { createdAt: "asc" },
-            take: 20,
-          },
+          messages: true,
         },
       });
-      if (existing) return existing;
+      outcome = "created_new";
+      lookupStrategy = sessionId ? "sessionId" : "create_new";
+
+      await this.emitConversationAndHistoryDebug({
+        organizationId,
+        conversation: resolved,
+        sessionId,
+        channel,
+        outcome,
+        lookupStrategy,
+        fallbackUsed,
+        reason,
+        contextWindowLimit,
+        currentMessage,
+        debugContext,
+      });
+
+      return resolved;
+    } catch (err: unknown) {
+      if (debugContext && isWhatsAppContextDebugEnabled()) {
+        emitWhatsAppContextDebug("CONVERSATION_RESOLVED", {
+          correlationId: debugContext.correlationId,
+          clinicId: organizationId,
+          conversationId: conversationId ?? null,
+          channel: channel || "chat",
+          outcome: "unresolved",
+          lookupStrategy,
+          fallbackUsed,
+          reason: err instanceof Error ? err.message : String(err),
+          sessionRef: sessionId ? hashDebugIdentifier(sessionId) : null,
+        });
+        emitWhatsAppContextDebug("HISTORY_RETRIEVED", {
+          correlationId: debugContext.correlationId,
+          conversationId: conversationId ?? null,
+          retrievedCount: 0,
+          orderedRoles: [],
+          messageIds: [],
+          timestamps: [],
+          isEmpty: true,
+          retrievalFailed: true,
+          error: err instanceof Error ? err.message : String(err),
+          truncationApplied: false,
+          contextWindowLimit,
+          currentMessageAlreadyInHistory: false,
+          messageSummaries: [],
+        });
+      }
+      throw err;
+    }
+  }
+
+  private static async emitConversationAndHistoryDebug(params: {
+    organizationId: string;
+    conversation: {
+      id: string;
+      bookingState: unknown;
+      messages: Array<{
+        id: string;
+        role: string;
+        content: string;
+        createdAt: Date;
+        toolName: string | null;
+      }>;
+    };
+    sessionId?: string;
+    channel?: string;
+    outcome: "existing_found" | "created_new";
+    lookupStrategy: "conversationId" | "sessionId" | "create_new";
+    fallbackUsed: boolean;
+    reason: string | null;
+    contextWindowLimit: number;
+    currentMessage?: string;
+    debugContext?: WhatsAppDebugContext;
+  }): Promise<void> {
+    const { debugContext } = params;
+    if (!debugContext || !isWhatsAppContextDebugEnabled()) {
+      return;
     }
 
-    return await db.conversation.create({
-      data: {
-        organizationId,
-        bookingState: {},
-      },
-      include: {
-        messages: true,
+    const { conversation } = params;
+    const bookingState = (conversation.bookingState as BookingState) || {};
+    debugContext.turnSummary.conversationId = conversation.id;
+    debugContext.turnSummary.retrievedHistoryCount =
+      conversation.messages.length;
+
+    emitWhatsAppContextDebug("CONVERSATION_RESOLVED", {
+      correlationId: debugContext.correlationId,
+      clinicId: params.organizationId,
+      conversationId: conversation.id,
+      channel: params.channel || "chat",
+      outcome: params.outcome,
+      lookupStrategy: params.lookupStrategy,
+      fallbackUsed: params.fallbackUsed,
+      reason: params.reason,
+      sessionRef: params.sessionId
+        ? hashDebugIdentifier(params.sessionId)
+        : null,
+      bookingStateSummary: {
+        status: bookingState.status ?? null,
+        serviceId: bookingState.serviceId ?? null,
+        serviceName: bookingState.serviceName ?? null,
+        requestedDate: bookingState.requestedDate ?? null,
+        lastOfferedSlotsCount: bookingState.lastOfferedSlots?.length ?? 0,
+        selectedTimeDisplay: bookingState.selectedTimeDisplay ?? null,
       },
     });
+
+    const totalPersistedCount = await db.conversationMessage.count({
+      where: { conversationId: conversation.id },
+    });
+
+    const timestamps = conversation.messages.map((m) =>
+      m.createdAt.toISOString(),
+    );
+    let chronologicalOrderVerified = true;
+    for (let i = 1; i < conversation.messages.length; i++) {
+      if (
+        conversation.messages[i - 1].createdAt.getTime() >
+        conversation.messages[i].createdAt.getTime()
+      ) {
+        chronologicalOrderVerified = false;
+        break;
+      }
+    }
+
+    const normalizedCurrent = params.currentMessage?.trim();
+    const currentMessageAlreadyInHistory = Boolean(
+      normalizedCurrent &&
+      conversation.messages.some(
+        (m) => m.role === "USER" && m.content.trim() === normalizedCurrent,
+      ),
+    );
+
+    emitWhatsAppContextDebug("HISTORY_RETRIEVED", {
+      correlationId: debugContext.correlationId,
+      conversationId: conversation.id,
+      retrievedCount: conversation.messages.length,
+      totalPersistedCount,
+      orderedRoles: conversation.messages.map((m) => m.role),
+      messageIds: conversation.messages.map((m) => m.id),
+      timestamps,
+      chronologicalOrderVerified,
+      isEmpty: conversation.messages.length === 0,
+      retrievalFailed: false,
+      truncationApplied: totalPersistedCount > conversation.messages.length,
+      contextWindowLimit: params.contextWindowLimit,
+      currentMessageAlreadyInHistory,
+      messageSummaries: conversation.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        createdAt: m.createdAt.toISOString(),
+        ...(m.toolName ? { toolName: m.toolName } : {}),
+        preview: redactAndBoundPreview(m.content, 80),
+      })),
+    });
+  }
+
+  private static async verifyPersistedMessageRetrievable(
+    conversationId: string,
+    messageId: string,
+  ): Promise<boolean> {
+    try {
+      const latestWindow = await db.conversationMessage.findMany({
+        where: { conversationId },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 20,
+        select: { id: true },
+      });
+      return latestWindow.some((m) => m.id === messageId);
+    } catch {
+      return false;
+    }
   }
 
   private static deduplicateSources(

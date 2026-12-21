@@ -3,7 +3,7 @@
   "daemons": {
     "whatsapp-worker": {
       "root": ".",
-      "entrypoint": "Dockerfile.daemon",
+      "entrypoint": "Dockerfile",
       "instances": {
         "iad1": 1
       },

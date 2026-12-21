@@ -2,6 +2,13 @@ import { db } from "@/lib/db";
 import { getBaileys } from "@/lib/whatsapp/baileys-loader";
 import { initDatabaseAuthState } from "@/lib/whatsapp/db-auth-state";
 import { ReceptionistService } from "@/lib/receptionist/service";
+import {
+  createWhatsAppDebugContext,
+  emitWhatsAppContextDebug,
+  hashDebugIdentifier,
+  isWhatsAppContextDebugEnabled,
+  redactAndBoundPreview,
+} from "@/lib/whatsapp/context-debug";
 import pino from "pino";
 import qrcode from "qrcode";
 import type {
@@ -36,6 +43,31 @@ interface ActiveSession {
   qrExpiresAt?: Date | null;
 }
 
+export interface WhatsAppMessagesUpsertEvent {
+  type: string;
+  messages: Array<{
+    key?: {
+      fromMe?: boolean;
+      remoteJid?: string;
+      id?: string;
+      participant?: string;
+    };
+    message?: {
+      conversation?: string;
+      extendedTextMessage?: { text?: string };
+    };
+  }>;
+}
+
+export function normalizeWhatsAppJid(jid: string): string {
+  const trimmed = jid.trim();
+  const atIdx = trimmed.indexOf("@");
+  if (atIdx === -1) return trimmed;
+  const userPart = trimmed.slice(0, atIdx).split(":")[0];
+  const domainPart = trimmed.slice(atIdx);
+  return `${userPart}${domainPart}`;
+}
+
 /**
  * WhatsApp Session Manager (Node.js Persistent Worker Engine)
  * Manages active Baileys WebSocket connections for all clinics.
@@ -58,6 +90,10 @@ export class WhatsAppSessionManager {
       WhatsAppSessionManager.instance = new WhatsAppSessionManager();
     }
     return WhatsAppSessionManager.instance;
+  }
+
+  public static createInstance(): WhatsAppSessionManager {
+    return new WhatsAppSessionManager();
   }
 
   /**
@@ -322,99 +358,9 @@ export class WhatsAppSessionManager {
       );
 
       // 8. Handle incoming messages via messages.upsert
-      sock.ev.on(
-        "messages.upsert",
-        async (m: {
-          type: string;
-          messages: Array<{
-            key?: {
-              fromMe?: boolean;
-              remoteJid?: string;
-              id?: string;
-              participant?: string;
-            };
-            message?: {
-              conversation?: string;
-              extendedTextMessage?: { text?: string };
-            };
-          }>;
-        }) => {
-          if (m.type !== "notify" || !m.messages?.length) return;
-
-          for (const msg of m.messages) {
-            try {
-              // Filter 1: Ignore messages sent by ourselves
-              if (msg.key?.fromMe) continue;
-
-              // Filter 2: Ignore group messages
-              const remoteJid = msg.key?.remoteJid || "";
-              if (!remoteJid || remoteJid.endsWith("@g.us")) continue;
-
-              // Filter 3: Ignore broadcast / status updates
-              if (
-                remoteJid === "status@broadcast" ||
-                remoteJid.includes("broadcast")
-              )
-                continue;
-
-              const messageId = msg.key?.id;
-              if (!messageId) continue;
-
-              // Filter 4: Extract text safely
-              const text = (
-                msg.message?.conversation ||
-                msg.message?.extendedTextMessage?.text ||
-                ""
-              ).trim();
-
-              if (!text) continue;
-
-              // Filter 5: Atomic deduplication via Prisma
-              try {
-                await db.whatsAppProcessedMessage.create({
-                  data: {
-                    organizationId,
-                    messageId,
-                    remoteJid,
-                    senderJid: msg.key?.participant || remoteJid,
-                  },
-                });
-              } catch (dbErr: unknown) {
-                // Unique constraint violation (P2002) means already processed
-                if (
-                  typeof dbErr === "object" &&
-                  dbErr !== null &&
-                  "code" in dbErr &&
-                  (dbErr as { code?: string }).code === "P2002"
-                ) {
-                  continue;
-                }
-                throw dbErr;
-              }
-
-              // 9. Route through existing AI Receptionist
-              const receptionistResponse =
-                await ReceptionistService.processMessage({
-                  organizationId,
-                  message: text,
-                  channel: "chat",
-                });
-
-              const replyText =
-                receptionistResponse.reply ||
-                "Thank you for contacting our clinic. How may we assist you with your dental care today?";
-
-              // 10. Send reply through Baileys socket
-              await sock.sendMessage(remoteJid, { text: replyText });
-            } catch (msgErr: unknown) {
-              console.error(
-                `[WhatsApp Manager] Error processing message for org ${organizationId}:`,
-                msgErr instanceof Error ? msgErr.message : "Internal error",
-              );
-            }
-          }
-        },
-      );
+      sock.ev.on("messages.upsert", async (m: WhatsAppMessagesUpsertEvent) => {
+        await this.handleIncomingMessages(organizationId, sock, m);
+      });
 
       this.initLocks.delete(organizationId);
 
@@ -447,6 +393,322 @@ export class WhatsAppSessionManager {
       return {
         status: "FAILED",
       };
+    }
+  }
+
+  /**
+   * Process incoming WhatsApp messages.upsert payload with atomic deduplication,
+   * persistent tenant-scoped conversation lookup, and AI Receptionist routing.
+   */
+  public async handleIncomingMessages(
+    organizationId: string,
+    sock: Pick<WASocketSession, "sendMessage">,
+    m: WhatsAppMessagesUpsertEvent,
+  ): Promise<void> {
+    const debugEnabled = isWhatsAppContextDebugEnabled();
+    if (m.type !== "notify" || !m.messages?.length) {
+      if (debugEnabled) {
+        emitWhatsAppContextDebug("INCOMING_EVENT", {
+          correlationId: null,
+          eventType: `messages.upsert:${m.type}`,
+          messageCategory: m.type !== "notify" ? "history_sync" : "empty_batch",
+          whatsappMessageId: null,
+          isDuplicate: false,
+          accepted: false,
+          ignoreReason:
+            m.type !== "notify" ? "non_notify_upsert" : "empty_messages",
+          clinicId: organizationId,
+        });
+      }
+      return;
+    }
+
+    for (const msg of m.messages) {
+      const rawRemoteJid = msg.key?.remoteJid || "";
+      const rawMessageId = msg.key?.id;
+      const detectedMessageType = msg.message?.conversation
+        ? "conversation"
+        : msg.message?.extendedTextMessage?.text !== undefined
+          ? "extendedTextMessage"
+          : "media_or_other";
+      const debugContext = createWhatsAppDebugContext({
+        clinicId: organizationId,
+        whatsappMessageId: rawMessageId,
+        senderJid: rawRemoteJid || undefined,
+        incomingMessageType: detectedMessageType,
+      });
+
+      try {
+        if (debugContext) {
+          emitWhatsAppContextDebug("TURN_START", {
+            correlationId: debugContext.correlationId,
+            whatsappMessageId: debugContext.whatsappMessageId ?? null,
+            clinicId: organizationId,
+            conversationId: null,
+            incomingMessageType: detectedMessageType,
+            senderRef: debugContext.senderRef ?? null,
+          });
+        }
+
+        // Filter 1: Ignore messages sent by ourselves
+        if (msg.key?.fromMe) {
+          if (debugContext) {
+            emitWhatsAppContextDebug("INCOMING_EVENT", {
+              correlationId: debugContext.correlationId,
+              eventType: `messages.upsert:${m.type}`,
+              messageCategory: "outgoing_self",
+              whatsappMessageId: rawMessageId ?? null,
+              isDuplicate: false,
+              accepted: false,
+              ignoreReason: "from_me",
+              senderRef: debugContext.senderRef ?? null,
+            });
+            debugContext.turnSummary.aiOutcome = "skipped_from_me";
+          }
+          continue;
+        }
+
+        // Filter 2: Ignore group messages
+        const remoteJid = rawRemoteJid;
+        if (!remoteJid || remoteJid.endsWith("@g.us")) {
+          if (debugContext) {
+            emitWhatsAppContextDebug("INCOMING_EVENT", {
+              correlationId: debugContext.correlationId,
+              eventType: `messages.upsert:${m.type}`,
+              messageCategory: remoteJid.endsWith("@g.us")
+                ? "group"
+                : "missing_remote_jid",
+              whatsappMessageId: rawMessageId ?? null,
+              isDuplicate: false,
+              accepted: false,
+              ignoreReason: remoteJid.endsWith("@g.us")
+                ? "group_message"
+                : "missing_remote_jid",
+              senderRef: debugContext.senderRef ?? null,
+            });
+            debugContext.turnSummary.aiOutcome = "skipped_group_or_empty_jid";
+          }
+          continue;
+        }
+
+        // Filter 3: Ignore broadcast / status updates
+        if (
+          remoteJid === "status@broadcast" ||
+          remoteJid.includes("broadcast")
+        ) {
+          if (debugContext) {
+            emitWhatsAppContextDebug("INCOMING_EVENT", {
+              correlationId: debugContext.correlationId,
+              eventType: `messages.upsert:${m.type}`,
+              messageCategory: "broadcast",
+              whatsappMessageId: rawMessageId ?? null,
+              isDuplicate: false,
+              accepted: false,
+              ignoreReason: "broadcast_or_status",
+              senderRef: debugContext.senderRef ?? null,
+            });
+            debugContext.turnSummary.aiOutcome = "skipped_broadcast";
+          }
+          continue;
+        }
+
+        const messageId = rawMessageId;
+        if (!messageId) {
+          if (debugContext) {
+            emitWhatsAppContextDebug("INCOMING_EVENT", {
+              correlationId: debugContext.correlationId,
+              eventType: `messages.upsert:${m.type}`,
+              messageCategory: "incoming_user",
+              whatsappMessageId: null,
+              isDuplicate: false,
+              accepted: false,
+              ignoreReason: "missing_message_id",
+              senderRef: debugContext.senderRef ?? null,
+            });
+            debugContext.turnSummary.aiOutcome = "skipped_missing_id";
+          }
+          continue;
+        }
+
+        // Filter 4: Extract text safely
+        const rawExtractedText =
+          msg.message?.conversation ||
+          msg.message?.extendedTextMessage?.text ||
+          "";
+        const text = rawExtractedText.trim();
+
+        if (debugContext) {
+          emitWhatsAppContextDebug("MESSAGE_PARSED", {
+            correlationId: debugContext.correlationId,
+            whatsappMessageId: messageId,
+            detectedMessageType,
+            textExtractionSucceeded: text.length > 0,
+            normalizedTextLength: text.length,
+            preview: text ? redactAndBoundPreview(text, 80) : "",
+          });
+        }
+
+        if (!text) {
+          if (debugContext) {
+            emitWhatsAppContextDebug("INCOMING_EVENT", {
+              correlationId: debugContext.correlationId,
+              eventType: `messages.upsert:${m.type}`,
+              messageCategory: "incoming_user",
+              whatsappMessageId: messageId,
+              isDuplicate: false,
+              accepted: false,
+              ignoreReason: "empty_or_non_text",
+              senderRef: debugContext.senderRef ?? null,
+            });
+            debugContext.turnSummary.aiOutcome = "skipped_empty_text";
+          }
+          continue;
+        }
+
+        // Filter 5: Atomic deduplication via Prisma
+        try {
+          await db.whatsAppProcessedMessage.create({
+            data: {
+              organizationId,
+              messageId,
+              remoteJid,
+              senderJid: msg.key?.participant || remoteJid,
+            },
+          });
+        } catch (dbErr: unknown) {
+          // Unique constraint violation (P2002) means already processed
+          if (
+            typeof dbErr === "object" &&
+            dbErr !== null &&
+            "code" in dbErr &&
+            (dbErr as { code?: string }).code === "P2002"
+          ) {
+            if (debugContext) {
+              emitWhatsAppContextDebug("INCOMING_EVENT", {
+                correlationId: debugContext.correlationId,
+                eventType: `messages.upsert:${m.type}`,
+                messageCategory: "incoming_user",
+                whatsappMessageId: messageId,
+                isDuplicate: true,
+                accepted: false,
+                ignoreReason: "duplicate_message",
+                senderRef: debugContext.senderRef ?? null,
+              });
+              debugContext.turnSummary.aiOutcome = "skipped_duplicate";
+            }
+            continue;
+          }
+          throw dbErr;
+        }
+
+        if (debugContext) {
+          emitWhatsAppContextDebug("INCOMING_EVENT", {
+            correlationId: debugContext.correlationId,
+            eventType: `messages.upsert:${m.type}`,
+            messageCategory: "incoming_user",
+            whatsappMessageId: messageId,
+            isDuplicate: false,
+            accepted: true,
+            ignoreReason: null,
+            senderRef: debugContext.senderRef ?? null,
+          });
+        }
+
+        // 9. Route through shared AI Receptionist with persistent WhatsApp sessionId
+        const sessionId = `whatsapp:${normalizeWhatsAppJid(remoteJid)}`;
+        if (debugContext) {
+          debugContext.senderRef = hashDebugIdentifier(sessionId);
+        }
+        const receptionistResponse = await ReceptionistService.processMessage({
+          organizationId,
+          sessionId,
+          message: text,
+          channel: "chat",
+          debugContext,
+        });
+
+        const replyText =
+          receptionistResponse.reply ||
+          "Thank you for contacting our clinic. How may we assist you with your dental care today?";
+
+        // 10. Send reply through Baileys socket
+        const sendStart = performance.now();
+        let delivered = false;
+        let sendError: string | null = null;
+        try {
+          await sock.sendMessage(remoteJid, { text: replyText });
+          delivered = true;
+          if (debugContext) {
+            debugContext.turnSummary.outboundSendOutcome = "sent";
+          }
+        } catch (deliveryErr: unknown) {
+          sendError =
+            deliveryErr instanceof Error
+              ? deliveryErr.message
+              : String(deliveryErr);
+          if (debugContext) {
+            debugContext.turnSummary.outboundSendOutcome = "failed";
+            emitWhatsAppContextDebug("OUTBOUND_DELIVERY", {
+              correlationId: debugContext.correlationId,
+              conversationId:
+                receptionistResponse.conversationId ??
+                debugContext.turnSummary.conversationId,
+              outboundAttempted: true,
+              delivered: false,
+              durationMs: Number((performance.now() - sendStart).toFixed(1)),
+              retryOccurred: false,
+              error: sendError,
+              replyMatchesAiResponse: replyText === receptionistResponse.reply,
+            });
+          }
+          throw deliveryErr;
+        }
+
+        if (debugContext && delivered) {
+          emitWhatsAppContextDebug("OUTBOUND_DELIVERY", {
+            correlationId: debugContext.correlationId,
+            conversationId:
+              receptionistResponse.conversationId ??
+              debugContext.turnSummary.conversationId,
+            outboundAttempted: true,
+            delivered: true,
+            durationMs: Number((performance.now() - sendStart).toFixed(1)),
+            retryOccurred: false,
+            error: null,
+            replyMatchesAiResponse: replyText === receptionistResponse.reply,
+          });
+        }
+      } catch (msgErr: unknown) {
+        if (debugContext && debugContext.turnSummary.aiOutcome === "not_run") {
+          debugContext.turnSummary.aiOutcome = "error";
+        }
+        console.error(
+          `[WhatsApp Manager] Error processing message for org ${organizationId}:`,
+          msgErr instanceof Error ? msgErr.message : "Internal error",
+        );
+      } finally {
+        if (debugContext) {
+          emitWhatsAppContextDebug("TURN_END", {
+            correlationId: debugContext.correlationId,
+            whatsappMessageId: debugContext.whatsappMessageId ?? null,
+            clinicId: debugContext.turnSummary.clinicId,
+            conversationId: debugContext.turnSummary.conversationId,
+            incomingMessageType: debugContext.incomingMessageType ?? null,
+            retrievedHistoryCount:
+              debugContext.turnSummary.retrievedHistoryCount,
+            finalModelInputMessageCount:
+              debugContext.turnSummary.finalModelInputMessageCount,
+            hasServiceSelectionContext:
+              debugContext.turnSummary.hasServiceSelectionContext,
+            hasAvailabilityResponseContext:
+              debugContext.turnSummary.hasAvailabilityResponseContext,
+            toolCallCount: debugContext.turnSummary.toolCallCount,
+            aiOutcome: debugContext.turnSummary.aiOutcome,
+            persistenceOutcome: debugContext.turnSummary.persistenceOutcome,
+            outboundSendOutcome: debugContext.turnSummary.outboundSendOutcome,
+          });
+        }
+      }
     }
   }
 

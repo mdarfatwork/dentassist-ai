@@ -22,6 +22,10 @@ import { runWidgetTests } from "./widget/widget.test";
 import { runPlaygroundTraceTests } from "./receptionist/playground-trace.test";
 import { runDashboardRoutesTests } from "./dashboard/dashboard-routes.test";
 import { runWhatsAppIntegrationTests } from "./whatsapp/whatsapp-integration.test";
+import { runWhatsAppContextTests } from "./whatsapp/whatsapp-context.test";
+import { runWhatsAppContextDebugTests } from "./whatsapp/whatsapp-context-debug.test";
+import { runClinicTimezoneUnitTests } from "./clinic/timezones.test";
+import { runClinicTimezoneUiTests } from "./clinic/clinic-timezone-ui.test";
 
 async function main() {
   console.log("\n=======================================================");
@@ -57,7 +61,15 @@ async function main() {
     console.log("");
     await runDashboardRoutesTests();
     console.log("");
+    await runWhatsAppContextDebugTests();
+    console.log("");
+    await runWhatsAppContextTests();
+    console.log("");
     await runWhatsAppIntegrationTests();
+    console.log("");
+    await runClinicTimezoneUnitTests();
+    console.log("");
+    await runClinicTimezoneUiTests();
     console.log("\n=======================================================");
     console.log("   All Phases 4, 5, 6, 7, 8 & 9 Automated Tests Passed! ✔");
     console.log("=======================================================\n");

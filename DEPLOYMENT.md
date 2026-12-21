@@ -551,7 +551,7 @@ The daemon is declared under the top-level `daemons` key in `vercel.json`:
   "daemons": {
     "whatsapp-worker": {
       "root": ".",
-      "entrypoint": "Dockerfile.daemon",
+      "entrypoint": "Dockerfile",
       "instances": {
         "iad1": 1
       },
@@ -603,7 +603,7 @@ pnpm dev
 pnpm worker:whatsapp
 
 # 3. (Optional) Test the production container image locally using Docker
-docker build -f Dockerfile.daemon -t dentassist-whatsapp-daemon .
+docker build -f Dockerfile -t dentassist-whatsapp-daemon .
 docker run --env-file .env.local dentassist-whatsapp-daemon
 ```
 

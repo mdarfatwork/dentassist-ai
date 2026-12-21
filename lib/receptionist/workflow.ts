@@ -17,15 +17,32 @@ import {
 import { ReceptionistProfiler } from "./profiler";
 
 import { type AITraceCollector } from "./trace";
+import { env } from "@/config/env";
+import {
+  type WhatsAppDebugContext,
+  emitWhatsAppContextDebug,
+  isWhatsAppContextDebugEnabled,
+  sanitizeToolArgsForDebug,
+  summarizeModelInputForDebug,
+} from "@/lib/whatsapp/context-debug";
+
+export interface WorkflowHistoryMessage {
+  role: string;
+  content: string;
+  toolName?: string | null;
+  toolArgs?: unknown;
+  toolResult?: unknown;
+}
 
 export interface WorkflowInput {
   organizationId: string;
   conversationId: string;
   message: string;
   bookingState: BookingState;
-  historyMessages: Array<{ role: string; content: string }>;
+  historyMessages: WorkflowHistoryMessage[];
   profiler?: ReceptionistProfiler;
   traceCollector?: AITraceCollector;
+  debugContext?: WhatsAppDebugContext;
 }
 
 export interface WorkflowResult {
@@ -72,6 +89,66 @@ function isNegationPhrase(text: string): boolean {
 }
 
 /**
+ * Converts persisted conversation messages (USER, TOOL, ASSISTANT) into valid
+ * chronological OpenAI-compatible ChatMessageParam entries without emitting
+ * orphan `role: "tool"` messages lacking `tool_call_id`.
+ */
+function buildModelHistoryMessages(
+  historyMessages: WorkflowHistoryMessage[],
+  maxMessages = 8,
+): ChatMessageParam[] {
+  const formatted: ChatMessageParam[] = [];
+  let pendingToolNotes: string[] = [];
+
+  const flushPendingTools = () => {
+    if (pendingToolNotes.length > 0) {
+      formatted.push({
+        role: "assistant",
+        content: pendingToolNotes.join("\n"),
+      });
+      pendingToolNotes = [];
+    }
+  };
+
+  for (const m of historyMessages) {
+    const role = m.role.toUpperCase();
+    if (role === "USER") {
+      flushPendingTools();
+      if (m.content) {
+        formatted.push({ role: "user", content: m.content });
+      }
+    } else if (role === "TOOL") {
+      const toolLabel = m.toolName || "tool";
+      const argsPart =
+        m.toolArgs !== undefined && m.toolArgs !== null
+          ? ` args=${JSON.stringify(m.toolArgs)}`
+          : "";
+      const rawResult =
+        m.toolResult !== undefined && m.toolResult !== null
+          ? JSON.stringify(m.toolResult)
+          : m.content || "";
+      const clipped =
+        rawResult.length > 500 ? `${rawResult.slice(0, 500)}...` : rawResult;
+      pendingToolNotes.push(
+        `[Tool ${toolLabel}${argsPart}] Result: ${clipped}`,
+      );
+    } else if (role === "ASSISTANT") {
+      const content =
+        pendingToolNotes.length > 0
+          ? `${pendingToolNotes.join("\n")}\n\n${m.content}`
+          : m.content;
+      pendingToolNotes = [];
+      if (content) {
+        formatted.push({ role: "assistant", content });
+      }
+    }
+  }
+
+  flushPendingTools();
+  return formatted.slice(-maxMessages);
+}
+
+/**
  * Detects if the message is explicitly choosing one of the offered slots
  */
 function matchOfferedSlot(
@@ -104,23 +181,62 @@ function matchOfferedSlot(
     return slots[slots.length - 1] || null;
   }
 
-  // 2. Direct time string match (e.g. "10:00", "10:00 AM", "10am", "10 am", "11:30", "9am", "9:00")
-  for (const slot of slots) {
-    const slotTimeLower = slot.timeString.toLowerCase(); // "10:00 am"
-    const slotTimeClean = slotTimeLower.replace(/\s+/g, ""); // "10:00am"
-    const slotWithoutAmPm = slotTimeClean.replace(/(am|pm)/, ""); // "10:00"
-    const hourOnly = slotWithoutAmPm.split(":")[0]; // "10" or "09"
-    const hourNum = parseInt(hourOnly, 10); // 10 or 9
+  const parsedSlots = slots.map((slot) => {
+    const slotTimeLower = slot.timeString.toLowerCase(); // e.g. "03:30 pm" or "3:30 pm"
+    const slotTimeClean = slotTimeLower.replace(/\s+/g, ""); // "3:30pm"
+    const meridianMatch = slotTimeClean.match(/(am|pm)$/);
+    const meridian = meridianMatch ? meridianMatch[1] : "";
+    const slotWithoutAmPm = slotTimeClean.replace(/(am|pm)$/, ""); // "3:30" or "03:30"
+    const [hourStr, minuteStr = "00"] = slotWithoutAmPm.split(":");
+    const hourNum = parseInt(hourStr, 10);
+    const minuteNum = parseInt(minuteStr, 10);
+    return {
+      slot,
+      slotTimeLower,
+      slotTimeClean,
+      slotWithoutAmPm,
+      meridian,
+      hourNum,
+      minuteStr: minuteStr.padStart(2, "0"),
+      minuteNum,
+    };
+  });
 
+  // 2a. Exact hour:minute matching first (e.g. "3:30", "03:30 PM") so "3:30" never matches "3:00 PM"
+  for (const s of parsedSlots) {
     if (
-      lower.includes(slotTimeLower) ||
-      lower.includes(slotTimeClean) ||
-      lower.includes(slotWithoutAmPm) ||
-      new RegExp(`\\b(?:0?${hourNum})(?::00)?\\s*(?:am|pm)?\\b`, "i").test(
-        lower,
-      )
+      lower.includes(s.slotTimeLower) ||
+      lower.includes(s.slotTimeClean) ||
+      lower.includes(s.slotWithoutAmPm)
     ) {
-      return slot;
+      return s.slot;
+    }
+    const exactHmRegex = new RegExp(
+      `\\b0?${s.hourNum}:${s.minuteStr}(?:\\s*(am|pm))?\\b`,
+      "i",
+    );
+    const match = lower.match(exactHmRegex);
+    if (match) {
+      const msgMeridian = match[1]?.toLowerCase();
+      if (!msgMeridian || !s.meridian || msgMeridian === s.meridian) {
+        return s.slot;
+      }
+    }
+  }
+
+  // 2b. Hour-only matching (e.g. "9am", "9 am", "10") only when message does not specify :MM
+  for (const s of parsedSlots) {
+    if (s.minuteNum !== 0) continue;
+    const hourOnlyRegex = new RegExp(
+      `\\b0?${s.hourNum}(?!:\\d{2})\\s*(am|pm)?\\b`,
+      "i",
+    );
+    const match = lower.match(hourOnlyRegex);
+    if (match) {
+      const msgMeridian = match[1]?.toLowerCase();
+      if (!msgMeridian || !s.meridian || msgMeridian === s.meridian) {
+        return s.slot;
+      }
     }
   }
 
@@ -188,13 +304,161 @@ function extractContactDetails(text: string): {
  * Replaces the unconstrained agentic tool loop with a predictable, high-speed pipeline.
  */
 export class ReceptionistWorkflowCoordinator {
+  private static resolveProviderDebugInfo(
+    aiProvider: ReturnType<typeof getAIProvider>,
+  ): { provider: string; model: string } {
+    const maybeManager = aiProvider as unknown as {
+      getSortedProviders?: () => Array<{ name: string; model: string }>;
+      getCircuitBreaker?: () => {
+        isEligible: (name: string) => { eligible: boolean };
+      };
+    };
+    if (
+      typeof maybeManager.getSortedProviders === "function" &&
+      typeof maybeManager.getCircuitBreaker === "function"
+    ) {
+      const cb = maybeManager.getCircuitBreaker();
+      const sorted = maybeManager.getSortedProviders();
+      const active =
+        sorted.find((entry) => cb.isEligible(entry.name).eligible) || sorted[0];
+      if (active) {
+        return { provider: active.name, model: active.model };
+      }
+    }
+    return {
+      provider: aiProvider.providerName,
+      model: env.AI_MODEL || "provider-default",
+    };
+  }
+
+  private static emitModelInputDebug(params: {
+    debugContext?: WhatsAppDebugContext;
+    conversationId: string;
+    stage: "intent_extraction" | "knowledge_response" | "general_response";
+    aiProvider: ReturnType<typeof getAIProvider>;
+    messages: ChatMessageParam[];
+    trimmedCurrentMessage: string;
+    bookingState: BookingState;
+    historyMessages: WorkflowHistoryMessage[];
+    modelHistoryCount: number;
+    maxModelHistoryMessages: number;
+  }): void {
+    const { debugContext } = params;
+    if (!debugContext || !isWhatsAppContextDebugEnabled()) return;
+
+    const { provider, model } = this.resolveProviderDebugInfo(
+      params.aiProvider,
+    );
+    const summary = summarizeModelInputForDebug({
+      messages: params.messages,
+      trimmedCurrentMessage: params.trimmedCurrentMessage,
+      bookingState: params.bookingState,
+    });
+    const rawToolMessages = params.historyMessages.filter(
+      (m) => m.role.toUpperCase() === "TOOL",
+    );
+
+    debugContext.turnSummary.finalModelInputMessageCount =
+      summary.totalMessageCount;
+    debugContext.turnSummary.hasServiceSelectionContext =
+      summary.hasServiceSelectionContext;
+    debugContext.turnSummary.hasAvailabilityResponseContext =
+      summary.hasPriorAvailabilityContext;
+
+    emitWhatsAppContextDebug("MODEL_INPUT_PREPARED", {
+      correlationId: debugContext.correlationId,
+      conversationId: params.conversationId,
+      stage: params.stage,
+      provider,
+      model,
+      ...summary,
+      toolCallMessageCount: rawToolMessages.length,
+      toolResultMessageCount: rawToolMessages.length,
+      availableToolNames: [],
+      transformationsApplied: {
+        rawHistoryCount: params.historyMessages.length,
+        modelHistoryCount: params.modelHistoryCount,
+        maxModelHistoryMessages: params.maxModelHistoryMessages,
+        droppedHistoryCount: Math.max(
+          0,
+          params.historyMessages.length - params.modelHistoryCount,
+        ),
+        toolMessagesFoldedIntoAssistant: rawToolMessages.length,
+        rawToolRoleCountInModelInput: params.messages.filter(
+          (m) => (m.role as string) === "tool",
+        ).length,
+      },
+    });
+  }
+
+  private static emitToolDebug(params: {
+    debugContext?: WhatsAppDebugContext;
+    toolName: string;
+    args?: Record<string, unknown>;
+    success: boolean;
+    error?: string | null;
+    durationMs: number;
+    addedToToolCalls: boolean;
+    additionalRoundRequired?: boolean;
+  }): void {
+    const { debugContext } = params;
+    if (!debugContext || !isWhatsAppContextDebugEnabled()) return;
+    if (params.addedToToolCalls) {
+      debugContext.turnSummary.toolCallCount += 1;
+    }
+    emitWhatsAppContextDebug("TOOL_EXECUTION", {
+      correlationId: debugContext.correlationId,
+      toolName: params.toolName,
+      invoked: true,
+      sanitizedArgs: sanitizeToolArgsForDebug(params.args),
+      success: params.success,
+      error: params.error ?? null,
+      durationMs: params.durationMs,
+      addedToToolCalls: params.addedToToolCalls,
+      additionalRoundRequired: params.additionalRoundRequired ?? false,
+    });
+  }
+
+  private static emitFastPathDebug(params: {
+    debugContext?: WhatsAppDebugContext;
+    conversationId: string;
+    fastPathName: string;
+    bookingState: BookingState;
+  }): void {
+    const { debugContext } = params;
+    if (!debugContext || !isWhatsAppContextDebugEnabled()) return;
+
+    debugContext.turnSummary.aiOutcome = `fastpath:${params.fastPathName}`;
+    debugContext.turnSummary.hasServiceSelectionContext = Boolean(
+      params.bookingState.serviceId || params.bookingState.serviceName,
+    );
+    debugContext.turnSummary.hasAvailabilityResponseContext = Boolean(
+      params.bookingState.lastOfferedSlots?.length,
+    );
+
+    emitWhatsAppContextDebug("FAST_PATH_RETURN", {
+      correlationId: debugContext.correlationId,
+      conversationId: params.conversationId,
+      fastPathName: params.fastPathName,
+      earlyReturnReason: params.fastPathName,
+      hasServiceSelectionContext:
+        debugContext.turnSummary.hasServiceSelectionContext,
+      hasPriorAvailabilityContext:
+        debugContext.turnSummary.hasAvailabilityResponseContext,
+      selectedTimeDisplay: params.bookingState.selectedTimeDisplay ?? null,
+      statusAfter: params.bookingState.status ?? null,
+    });
+  }
+
   public static async execute(input: WorkflowInput): Promise<WorkflowResult> {
     const {
       organizationId,
+      conversationId,
       message,
       historyMessages,
       profiler,
       traceCollector,
+      debugContext,
     } = input;
     const trimmedMessage = message.trim();
     const bookingState: BookingState = { ...input.bookingState };
@@ -230,6 +494,12 @@ export class ReceptionistWorkflowCoordinator {
           provider: "deterministic",
           model: "fast-path-affirmation",
         });
+        this.emitFastPathDebug({
+          debugContext,
+          conversationId,
+          fastPathName: "awaiting_confirmation_affirmation",
+          bookingState,
+        });
         return await this.executeConfirmedBooking(
           organizationId,
           clinicName,
@@ -237,6 +507,7 @@ export class ReceptionistWorkflowCoordinator {
           bookingState,
           toolCalls,
           profiler,
+          debugContext,
         );
       }
 
@@ -248,6 +519,12 @@ export class ReceptionistWorkflowCoordinator {
         });
         bookingState.status = "collecting";
         bookingState.confirmationPending = false;
+        this.emitFastPathDebug({
+          debugContext,
+          conversationId,
+          fastPathName: "awaiting_confirmation_negation",
+          bookingState,
+        });
         return {
           reply: `Understood, I have cancelled the pending booking request. How else may I assist you with ${clinicName}?`,
           bookingState,
@@ -286,6 +563,13 @@ export class ReceptionistWorkflowCoordinator {
       if (contact.name) bookingState.patientName = contact.name;
       if (contact.email) bookingState.patientEmail = contact.email;
       if (contact.phone) bookingState.patientPhone = contact.phone;
+
+      this.emitFastPathDebug({
+        debugContext,
+        conversationId,
+        fastPathName: "slot_selection_match",
+        bookingState,
+      });
 
       return this.handleSlotSelectionContinuation(
         clinicName,
@@ -346,6 +630,13 @@ export class ReceptionistWorkflowCoordinator {
           entities: { patient: contact },
         });
 
+        this.emitFastPathDebug({
+          debugContext,
+          conversationId,
+          fastPathName: "patient_details_intake",
+          bookingState,
+        });
+
         return this.handleSlotSelectionContinuation(
           clinicName,
           clinicTimezone,
@@ -367,6 +658,12 @@ export class ReceptionistWorkflowCoordinator {
           provider: "deterministic",
           model: "fast-path-negation",
         });
+        this.emitFastPathDebug({
+          debugContext,
+          conversationId,
+          fastPathName: "confirmation_negation",
+          bookingState,
+        });
         return {
           reply: `No problem! I have cancelled this booking request. Please let me know whenever you'd like to explore alternative dates or services.`,
           bookingState,
@@ -386,6 +683,12 @@ export class ReceptionistWorkflowCoordinator {
           provider: "deterministic",
           model: "fast-path-affirmation",
         });
+        this.emitFastPathDebug({
+          debugContext,
+          conversationId,
+          fastPathName: "confirmation_affirmation",
+          bookingState,
+        });
         return await this.executeConfirmedBooking(
           organizationId,
           clinicName,
@@ -393,6 +696,7 @@ export class ReceptionistWorkflowCoordinator {
           bookingState,
           toolCalls,
           profiler,
+          debugContext,
         );
       }
     }
@@ -430,14 +734,34 @@ Rules:
 5. For address, phone, email, contact, use CLINIC_INFO.
 6. Output ONLY raw JSON.`;
 
+    const modelHistory = buildModelHistoryMessages(historyMessages);
+
     const extractionMessages: ChatMessageParam[] = [
       { role: "system", content: extractionSystemPrompt },
-      ...historyMessages.slice(-4).map((m) => ({
-        role: m.role.toLowerCase() as "user" | "assistant",
-        content: m.content,
-      })),
+      ...modelHistory,
       { role: "user", content: trimmedMessage },
     ];
+
+    this.emitModelInputDebug({
+      debugContext,
+      conversationId,
+      stage: "intent_extraction",
+      aiProvider,
+      messages: extractionMessages,
+      trimmedCurrentMessage: trimmedMessage,
+      bookingState,
+      historyMessages,
+      modelHistoryCount: modelHistory.length,
+      maxModelHistoryMessages: 8,
+    });
+
+    if (debugContext && isWhatsAppContextDebugEnabled()) {
+      emitWhatsAppContextDebug("AI_EXECUTION_START", {
+        correlationId: debugContext.correlationId,
+        stage: "intent_extraction",
+        ...this.resolveProviderDebugInfo(aiProvider),
+      });
+    }
 
     let extraction: ReceptionistIntentExtraction | null = null;
     let extractionError: unknown = null;
@@ -459,6 +783,28 @@ Rules:
     const extractionDuration = Number(
       (performance.now() - extractionStart).toFixed(1),
     );
+    if (debugContext && isWhatsAppContextDebugEnabled()) {
+      debugContext.turnSummary.aiOutcome = extraction
+        ? `extracted:${extraction.intent}`
+        : "extraction_failed";
+      emitWhatsAppContextDebug("AI_EXECUTION_COMPLETE", {
+        correlationId: debugContext.correlationId,
+        stage: "intent_extraction",
+        durationMs: extractionDuration,
+        success: Boolean(extraction),
+        error: extractionError
+          ? extractionError instanceof Error
+            ? extractionError.message
+            : String(extractionError)
+          : null,
+        extractedIntent: extraction?.intent ?? null,
+        extractedHasServiceName: Boolean(extraction?.serviceName),
+        extractedServiceName: extraction?.serviceName ?? null,
+        extractedHasDateRef: Boolean(extraction?.dateReference),
+        extractedHasTimePref: Boolean(extraction?.timePreference),
+        extractedHasSelectedSlot: Boolean(extraction?.selectedSlot),
+      });
+    }
     profiler?.endStage("Intent & Entity Extraction", {
       intent: extraction?.intent || (extractionError ? "AI_FAILED" : "UNKNOWN"),
       serviceName: extraction?.serviceName,
@@ -661,6 +1007,7 @@ Rules:
         bookingState,
         toolCalls,
         profiler,
+        debugContext,
       );
     }
 
@@ -689,7 +1036,9 @@ Rules:
 
       case "CLINIC_INFO": {
         profiler?.startStage("Tool [getClinicInfo]");
+        const toolStart = performance.now();
         const info = await ClinicService.getClinicInfo(organizationId);
+        const toolDuration = Number((performance.now() - toolStart).toFixed(1));
         profiler?.endStage("Tool [getClinicInfo]");
 
         toolCalls.push({
@@ -699,6 +1048,14 @@ Rules:
           result: info,
           executionTimeMs: 10,
         });
+        this.emitToolDebug({
+          debugContext,
+          toolName: "getClinicInfo",
+          args: {},
+          success: true,
+          durationMs: toolDuration,
+          addedToToolCalls: true,
+        });
 
         const reply = `**${info?.name || clinicName}**\n- **Address**: ${info?.address || "Please contact our front desk for directions."}\n- **Phone**: ${info?.phone || "Not specified"}\n- **Email**: ${info?.email || "Not specified"}\n- **Timezone**: ${info?.timezone || clinicTimezone}\n\nPlease let me know if you would like to schedule an appointment or have questions about our treatments.`;
         return { reply, bookingState, toolCalls };
@@ -706,7 +1063,9 @@ Rules:
 
       case "CLINIC_HOURS": {
         profiler?.startStage("Tool [getClinicHours]");
+        const toolStart = performance.now();
         const hours = await ClinicService.getClinicHours(organizationId);
+        const toolDuration = Number((performance.now() - toolStart).toFixed(1));
         profiler?.endStage("Tool [getClinicHours]");
 
         toolCalls.push({
@@ -715,6 +1074,14 @@ Rules:
           args: {},
           result: hours,
           executionTimeMs: 10,
+        });
+        this.emitToolDebug({
+          debugContext,
+          toolName: "getClinicHours",
+          args: {},
+          success: true,
+          durationMs: toolDuration,
+          addedToToolCalls: true,
         });
 
         const scheduleLines = hours.weeklySchedule
@@ -737,7 +1104,9 @@ Rules:
 
       case "SERVICE_CATALOG": {
         profiler?.startStage("Tool [listServices]");
+        const toolStart = performance.now();
         const services = await ClinicService.listServices(organizationId);
+        const toolDuration = Number((performance.now() - toolStart).toFixed(1));
         profiler?.endStage("Tool [listServices]");
 
         toolCalls.push({
@@ -746,6 +1115,14 @@ Rules:
           args: {},
           result: services,
           executionTimeMs: 10,
+        });
+        this.emitToolDebug({
+          debugContext,
+          toolName: "listServices",
+          args: {},
+          success: true,
+          durationMs: toolDuration,
+          addedToToolCalls: true,
         });
 
         if (services.length === 0) {
@@ -773,11 +1150,13 @@ Rules:
           extraction.serviceName ||
           trimmedMessage;
         profiler?.startStage("Tool [searchKnowledge]");
+        const toolStart = performance.now();
         const chunks = await RetrievalService.search({
           organizationId,
           query: queryToSearch,
           topK: 3,
         });
+        const toolDuration = Number((performance.now() - toolStart).toFixed(1));
         profiler?.endStage("Tool [searchKnowledge]", {
           chunksFound: chunks.length,
         });
@@ -802,6 +1181,14 @@ Rules:
           })),
           executionTimeMs: 50,
         });
+        this.emitToolDebug({
+          debugContext,
+          toolName: "searchKnowledge",
+          args: { query: queryToSearch },
+          success: true,
+          durationMs: toolDuration,
+          addedToToolCalls: true,
+        });
 
         if (chunks.length === 0) {
           return {
@@ -825,13 +1212,54 @@ Rules:
           { role: "user", content: trimmedMessage },
         ];
 
+        this.emitModelInputDebug({
+          debugContext,
+          conversationId,
+          stage: "knowledge_response",
+          aiProvider,
+          messages: genPrompt,
+          trimmedCurrentMessage: trimmedMessage,
+          bookingState,
+          historyMessages,
+          modelHistoryCount: 0,
+          maxModelHistoryMessages: 0,
+        });
+
+        if (debugContext && isWhatsAppContextDebugEnabled()) {
+          emitWhatsAppContextDebug("AI_EXECUTION_START", {
+            correlationId: debugContext.correlationId,
+            stage: "knowledge_response",
+            ...this.resolveProviderDebugInfo(aiProvider),
+          });
+        }
+        const genStart = performance.now();
+
         let generatedReply = "";
         try {
           generatedReply = await aiProvider.generateText({
             messages: genPrompt,
             temperature: 0.2,
           });
+          if (debugContext && isWhatsAppContextDebugEnabled()) {
+            emitWhatsAppContextDebug("AI_EXECUTION_COMPLETE", {
+              correlationId: debugContext.correlationId,
+              stage: "knowledge_response",
+              durationMs: Number((performance.now() - genStart).toFixed(1)),
+              success: true,
+              error: null,
+            });
+          }
         } catch (err: unknown) {
+          if (debugContext && isWhatsAppContextDebugEnabled()) {
+            debugContext.turnSummary.aiOutcome = "knowledge_generation_failed";
+            emitWhatsAppContextDebug("AI_EXECUTION_COMPLETE", {
+              correlationId: debugContext.correlationId,
+              stage: "knowledge_response",
+              durationMs: Number((performance.now() - genStart).toFixed(1)),
+              success: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
           console.warn(
             "[ReceptionistWorkflow] Knowledge response generation failed across providers:",
             err,
@@ -862,6 +1290,7 @@ Rules:
           extraction,
           toolCalls,
           profiler,
+          debugContext,
         );
       }
 
@@ -893,6 +1322,7 @@ Rules:
           extraction,
           toolCalls,
           profiler,
+          debugContext,
         );
       }
 
@@ -920,6 +1350,7 @@ Rules:
           bookingState,
           toolCalls,
           profiler,
+          debugContext,
         );
       }
 
@@ -930,6 +1361,7 @@ Rules:
           extraction,
           toolCalls,
           profiler,
+          debugContext,
         );
       }
 
@@ -955,6 +1387,7 @@ Rules:
 
         // Single generation call answering politely as the clinic receptionist
         profiler?.startStage("Response Generation");
+        const generalHistory = buildModelHistoryMessages(historyMessages);
         const answerPrompt: ChatMessageParam[] = [
           {
             role: "system",
@@ -964,12 +1397,31 @@ Operating guidelines:
 - NEVER invent services, dentist names, fees, or availability.
 - Calm, professional tone. No slang or excessive emojis.`,
           },
-          ...historyMessages.slice(-4).map((m) => ({
-            role: m.role.toLowerCase() as "user" | "assistant",
-            content: m.content,
-          })),
+          ...generalHistory,
           { role: "user", content: trimmedMessage },
         ];
+
+        this.emitModelInputDebug({
+          debugContext,
+          conversationId,
+          stage: "general_response",
+          aiProvider,
+          messages: answerPrompt,
+          trimmedCurrentMessage: trimmedMessage,
+          bookingState,
+          historyMessages,
+          modelHistoryCount: generalHistory.length,
+          maxModelHistoryMessages: 8,
+        });
+
+        if (debugContext && isWhatsAppContextDebugEnabled()) {
+          emitWhatsAppContextDebug("AI_EXECUTION_START", {
+            correlationId: debugContext.correlationId,
+            stage: "general_response",
+            ...this.resolveProviderDebugInfo(aiProvider),
+          });
+        }
+        const genStart = performance.now();
 
         let genericReply = "";
         try {
@@ -977,7 +1429,26 @@ Operating guidelines:
             messages: answerPrompt,
             temperature: 0.2,
           });
+          if (debugContext && isWhatsAppContextDebugEnabled()) {
+            emitWhatsAppContextDebug("AI_EXECUTION_COMPLETE", {
+              correlationId: debugContext.correlationId,
+              stage: "general_response",
+              durationMs: Number((performance.now() - genStart).toFixed(1)),
+              success: true,
+              error: null,
+            });
+          }
         } catch (err: unknown) {
+          if (debugContext && isWhatsAppContextDebugEnabled()) {
+            debugContext.turnSummary.aiOutcome = "general_generation_failed";
+            emitWhatsAppContextDebug("AI_EXECUTION_COMPLETE", {
+              correlationId: debugContext.correlationId,
+              stage: "general_response",
+              durationMs: Number((performance.now() - genStart).toFixed(1)),
+              success: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
           console.warn(
             "[ReceptionistWorkflow] General response generation failed across providers:",
             err,
@@ -1010,6 +1481,7 @@ Operating guidelines:
     extraction: ReceptionistIntentExtraction,
     toolCalls: ReceptionistToolCall[],
     profiler?: ReceptionistProfiler,
+    debugContext?: WhatsAppDebugContext,
   ): Promise<WorkflowResult> {
     // If no service is resolved yet
     if (!bookingState.serviceId) {
@@ -1043,6 +1515,7 @@ Operating guidelines:
     });
 
     profiler?.startStage("Tool [checkAvailability]");
+    const toolStart = performance.now();
     const availability = await AppointmentService.checkAvailability({
       organizationId,
       serviceId: bookingState.serviceId,
@@ -1050,21 +1523,32 @@ Operating guidelines:
       date: bookingState.requestedDate,
       preferredTimeRange: timePrefRange,
     });
+    const toolDuration = Number((performance.now() - toolStart).toFixed(1));
     profiler?.endStage("Tool [checkAvailability]", {
       isAvailable: availability.isAvailable,
       slotsCount: availability.availableSlots.length,
     });
 
+    const checkArgs = {
+      serviceId: bookingState.serviceId,
+      date: bookingState.requestedDate,
+      preferredTimeRange: timePrefRange,
+    };
+
     toolCalls.push({
       id: `call_${Date.now()}`,
       name: "checkAvailability",
-      args: {
-        serviceId: bookingState.serviceId,
-        date: bookingState.requestedDate,
-        preferredTimeRange: timePrefRange,
-      },
+      args: checkArgs,
       result: availability,
       executionTimeMs: 40,
+    });
+    this.emitToolDebug({
+      debugContext,
+      toolName: "checkAvailability",
+      args: checkArgs,
+      success: true,
+      durationMs: toolDuration,
+      addedToToolCalls: true,
     });
 
     if (!availability.isAvailable || availability.availableSlots.length === 0) {
@@ -1143,6 +1627,7 @@ Operating guidelines:
     bookingState: BookingState,
     toolCalls: ReceptionistToolCall[],
     profiler?: ReceptionistProfiler,
+    debugContext?: WhatsAppDebugContext,
   ): Promise<WorkflowResult> {
     if (
       !bookingState.serviceId ||
@@ -1159,6 +1644,7 @@ Operating guidelines:
     }
 
     profiler?.startStage("Final Availability Check & Booking");
+    const toolStart = performance.now();
     try {
       const booking = await AppointmentService.bookAppointment({
         organizationId,
@@ -1170,23 +1656,33 @@ Operating guidelines:
         patientPhone: bookingState.patientPhone,
       });
 
+      const toolDuration = Number((performance.now() - toolStart).toFixed(1));
       profiler?.endStage("Final Availability Check & Booking", {
         reference: booking.reference,
         success: true,
       });
 
+      const bookArgs = {
+        serviceId: bookingState.serviceId,
+        startTime: bookingState.selectedStartTime,
+        patientName: bookingState.patientName,
+        patientEmail: bookingState.patientEmail,
+        patientPhone: bookingState.patientPhone,
+      };
       toolCalls.push({
         id: `call_${Date.now()}`,
         name: "bookAppointment",
-        args: {
-          serviceId: bookingState.serviceId,
-          startTime: bookingState.selectedStartTime,
-          patientName: bookingState.patientName,
-          patientEmail: bookingState.patientEmail,
-          patientPhone: bookingState.patientPhone,
-        },
+        args: bookArgs,
         result: booking,
         executionTimeMs: 120,
+      });
+      this.emitToolDebug({
+        debugContext,
+        toolName: "bookAppointment",
+        args: bookArgs,
+        success: true,
+        durationMs: toolDuration,
+        addedToToolCalls: true,
       });
 
       bookingState.status = "completed";
@@ -1258,6 +1754,7 @@ Operating guidelines:
     extraction: ReceptionistIntentExtraction,
     toolCalls: ReceptionistToolCall[],
     profiler?: ReceptionistProfiler,
+    debugContext?: WhatsAppDebugContext,
   ): Promise<WorkflowResult> {
     const reference = extraction.appointmentReference;
     if (!reference) {
@@ -1269,6 +1766,7 @@ Operating guidelines:
     }
 
     profiler?.startStage("Tool [cancelAppointment]");
+    const toolStart = performance.now();
     try {
       const result = await AppointmentService.cancelAppointment({
         organizationId,
@@ -1276,6 +1774,7 @@ Operating guidelines:
         patientEmail: extraction.patient?.email ?? undefined,
         patientPhone: extraction.patient?.phone ?? undefined,
       });
+      const toolDuration = Number((performance.now() - toolStart).toFixed(1));
       profiler?.endStage("Tool [cancelAppointment]", {
         success: result.success,
       });
@@ -1286,6 +1785,14 @@ Operating guidelines:
         args: { reference },
         result,
         executionTimeMs: 40,
+      });
+      this.emitToolDebug({
+        debugContext,
+        toolName: "cancelAppointment",
+        args: { reference },
+        success: true,
+        durationMs: toolDuration,
+        addedToToolCalls: true,
       });
 
       return {
